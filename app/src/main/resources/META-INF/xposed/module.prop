@@ -7,4 +7,4 @@ versionCode=1
 minApiVersion=102
 targetApiVersion=102
 staticScope=true
-autoHotReload=true
+autoHotReload=false

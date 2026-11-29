@@ -29,5 +29,5 @@ wifikeyxposed.keystore
 keystore.b64
 .agents/
 .codegraph/
-AGENTS.md
+/work/
 tmp/

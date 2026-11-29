@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"
-        android:maxSdkVersion="32" />
-    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <permission
         android:name="com.ty.wifikeyxposed.permission.SEND_HOST_COMMAND"
         android:protectionLevel="signature" />
     <uses-permission android:name="com.ty.wifikeyxposed.permission.SEND_HOST_COMMAND" />
+
+    <queries>
+        <package android:name="com.snda.wifilocating" />
+    </queries>
 
     <application
         android:name=".ModuleApp"
@@ -22,8 +22,14 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.WIfikeyXposed">
 
-        <activity android:name=".SettingsActivity"
-            android:exported="true" />
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="de.robv.android.xposed.category.MODULE_SETTINGS" />
+            </intent-filter>
+        </activity>
 
         <activity-alias
             android:name=".LauncherActivity"

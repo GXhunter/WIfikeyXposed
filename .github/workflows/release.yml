@@ -132,9 +132,85 @@ jobs:
           } > app/keystore.properties
           echo "签名材料已就绪"
 
+      - name: 运行单元测试与 Lint
+        shell: bash
+        run: ./gradlew :app:testDebugUnitTest :app:lintRelease --stacktrace
+
       - name: 构建 Release APK
         shell: bash
         run: ./gradlew :app:assembleRelease --stacktrace
+
+      - name: 校验 Release APK 入口与 DEX 边界
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import struct, sys, zipfile
+          apk = "app/build/outputs/apk/release/app-release.apk"
+          with zipfile.ZipFile(apk) as z:
+              names = set(z.namelist())
+              for req in ("META-INF/xposed/java_init.list", "META-INF/xposed/module.prop", "META-INF/xposed/scope.list"):
+                  assert req in names, f"Missing {req}"
+              java_init = z.read("META-INF/xposed/java_init.list").decode().strip()
+              assert java_init == "com.ty.wifikeyxposed.MainHook", f"Unexpected java_init: {java_init}"
+              prop = z.read("META-INF/xposed/module.prop").decode()
+              assert "minApiVersion=102" in prop and "autoHotReload=false" in prop, f"Unexpected module.prop:\n{prop}"
+              scope = z.read("META-INF/xposed/scope.list").decode().strip()
+              assert scope == "com.snda.wifilocating", f"Unexpected scope: {scope}"
+              sos = sorted(n for n in names if n.startswith("lib/") and n.endswith("/libdexkit.so"))
+              print("Native ABI libs:", sos)
+              assert sos, "Missing libdexkit.so"
+              found_main_hook = False
+              hooker_count = 0
+              for name in sorted(names):
+                  if not name.endswith(".dex"):
+                      continue
+                  data = z.read(name)
+                  str_sz, str_off, type_sz, type_off, proto_sz, proto_off, field_sz, field_off, meth_sz, meth_off, cls_sz, cls_off = struct.unpack_from("<12I", data, 56)
+                  def uleb(pos):
+                      res, shift = 0, 0
+                      while True:
+                          b = data[pos]; pos += 1
+                          res |= (b & 0x7f) << shift
+                          if not (b & 0x80): return res, pos
+                          shift += 7
+                  def read_str(idx):
+                      off = struct.unpack_from("<I", data, str_off + idx * 4)[0]
+                      _, p = uleb(off)
+                      return data[p:data.index(0, p)].decode("utf-8", "replace")
+                  def read_type(idx):
+                      return read_str(struct.unpack_from("<I", data, type_off + idx * 4)[0])
+                  def read_meth(idx):
+                      cidx, _, nidx = struct.unpack_from("<HHI", data, meth_off + idx * 8)
+                      return read_type(cidx), read_str(nidx)
+                  for i in range(cls_sz):
+                      tidx, _, _, ifaces_off, _, _, cdata, _ = struct.unpack_from("<8I", data, cls_off + i * 32)
+                      cname = read_type(tidx)
+                      assert not cname.startswith("Lio/github/libxposed/api/"), f"compileOnly API packed: {cname}"
+                      if cname == "Lcom/ty/wifikeyxposed/MainHook;":
+                          found_main_hook = True
+                      if ifaces_off != 0:
+                          cnt = struct.unpack_from("<I", data, ifaces_off)[0]
+                          ifaces = [read_type(struct.unpack_from("<H", data, ifaces_off + 4 + j * 2)[0]) for j in range(cnt)]
+                          if "Lio/github/libxposed/api/XposedInterface$Hooker;" in ifaces:
+                              hooker_count += 1
+                              assert cdata != 0, f"Hooker {cname} has no class_data"
+                              pos = cdata
+                              sf, pos = uleb(pos); inf, pos = uleb(pos); dm, pos = uleb(pos); vm, pos = uleb(pos)
+                              for _ in range(sf + inf):
+                                  _, pos = uleb(pos); _, pos = uleb(pos)
+                              methods = []
+                              for count in (dm, vm):
+                                  mid = 0
+                                  for _ in range(count):
+                                      diff, pos = uleb(pos); mid += diff
+                                      _, pos = uleb(pos); _, pos = uleb(pos)
+                                      methods.append(read_meth(mid)[1])
+                              assert "intercept" in methods, f"Hooker {cname} missing intercept"
+              assert found_main_hook, "MainHook missing from DEX"
+              assert hooker_count > 0, "No Hooker implementations found"
+              print(f"Verified MainHook + {hooker_count} Hooker.intercept implementations")
+          PY
 
       - name: 整理产物并校验签名
         id: artifact

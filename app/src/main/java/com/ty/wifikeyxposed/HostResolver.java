@@ -7,6 +7,7 @@ import org.luckypray.dexkit.DexKitBridge;
 import org.luckypray.dexkit.wrap.DexField;
 import org.luckypray.dexkit.wrap.DexMethod;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -14,29 +15,39 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
+import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+import java.util.zip.ZipOutputStream;
 
 /** 只在安装阶段解析；关闭 Bridge 后回调持有本代 ClassLoader 解析的成员。 */
 final class HostResolver implements AutoCloseable {
     private static final int MAX_FAILURE_LEN = 160;
     private static final int DEX_HEADER_SIZE = 112;
     private static final int DEX_ENDIAN_CONSTANT = 0x12345678;
+    private static final long MAX_MEMORY_DEX_BYTES = 64L * 1024L * 1024L;
+    private static final String MERGED_ZIP_PREFIX = "wifikey-dex-merge-";
+    private static final String MERGED_ZIP_SUFFIX = ".zip";
     private static final Pattern CLASSES_DEX_PATTERN = Pattern.compile("^classes(?:[2-9][0-9]*)?\\.dex$");
     private final ClassLoader mLoader;
-    private final String mApk;
+    private final List<File> mApkFiles;
     private final String mPackageName;
     private final Consumer<String> mLog;
+    private final File mCacheDir;
     private final AtomicFile mCacheFile;
     private final Properties mCache = new Properties();
     private final Map<String, List<String>> mResolved = new HashMap<>();
@@ -45,8 +56,15 @@ final class HostResolver implements AutoCloseable {
     private boolean mFastPathVerified;
     private DexKitBridge mBridge;
     private HostRules mRules;
+    private File mTempMergedApk;
     private RuntimeException mBridgeFailure;
     private boolean mDirty;
+
+    enum DexStatus {
+        VALID_CODE,
+        NO_DEX,
+        INVALID
+    }
 
     HostResolver(ApplicationInfo host, ClassLoader loader, Consumer<String> log) throws Exception {
         this(host, loader, log, true);
@@ -56,23 +74,22 @@ final class HostResolver implements AutoCloseable {
         if (host == null || !"com.snda.wifilocating".equals(host.packageName)) {
             throw new IllegalArgumentException("Unexpected host");
         }
-        // shortcut: 当前只验证 base DEX；出现 split/动态代码时先停用自适应，覆盖真实样本后再扩展。
-        if (host.splitSourceDirs != null && host.splitSourceDirs.length != 0) {
-            throw new IllegalStateException("Split APK requires separate validation");
-        }
         mLoader = loader;
-        mApk = host.sourceDir;
+        mApkFiles = collectApkFiles(host);
         mPackageName = host.packageName;
         mLog = log;
         mAllowScan = allowScan;
-        mCacheFile = new AtomicFile(new File(host.dataDir, "cache/wifikey-symbols.properties"));
+        mCacheDir = new File(host.dataDir, "cache");
+        mCacheFile = new AtomicFile(new File(mCacheDir, "wifikey-symbols.properties"));
+        if (mAllowScan) {
+            cleanupStaleMergedZips(mCacheDir);
+        }
         try (FileInputStream input = mCacheFile.openRead()) {
             mCache.load(input);
         } catch (IOException | IllegalArgumentException ignored) {
             mCache.clear();
         }
-        File apkFile = new File(mApk);
-        String meta = apkMeta(apkFile);
+        String meta = apkMeta(mApkFiles);
         boolean headerValid = validCacheHeader(mCache, HostRules.CACHE_FORMAT, mPackageName);
         if (headerValid && meta.equals(mCache.getProperty("apk.meta"))
                 && isSha256Hex(mCache.getProperty("apk.sha256"))) {
@@ -86,7 +103,7 @@ final class HostResolver implements AutoCloseable {
             mFastPathVerified = true;
             return;
         }
-        String sha = fingerprint(apkFile);
+        String sha = fingerprint(mApkFiles);
         mFastPathVerified = true;
         if (headerValid && sha.equals(mCache.getProperty("apk.sha256"))) {
             mCache.setProperty("apk.meta", meta);
@@ -95,6 +112,33 @@ final class HostResolver implements AutoCloseable {
         }
         resetCache(mCache, HostRules.CACHE_FORMAT, mPackageName, meta, sha);
         mDirty = true;
+    }
+
+    private static List<File> collectApkFiles(ApplicationInfo host) throws IOException {
+        return collectApkFiles(host.sourceDir, host.splitSourceDirs);
+    }
+
+    static List<File> collectApkFiles(String sourceDir, String[] splitSourceDirs) throws IOException {
+        if (sourceDir == null || sourceDir.isEmpty()) {
+            throw new IOException("Host APK missing");
+        }
+        List<File> files = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        seen.add(sourceDir);
+        files.add(new File(sourceDir));
+        if (splitSourceDirs != null && splitSourceDirs.length > 0) {
+            List<String> splits = new ArrayList<>();
+            for (String split : splitSourceDirs) {
+                if (split != null && !split.isEmpty() && seen.add(split)) {
+                    splits.add(split);
+                }
+            }
+            Collections.sort(splits);
+            for (String split : splits) {
+                files.add(new File(split));
+            }
+        }
+        return Collections.unmodifiableList(files);
     }
 
     Method method(String key) throws ReflectiveOperationException {
@@ -215,11 +259,10 @@ final class HostResolver implements AutoCloseable {
     private void ensureBridge() {
         if (mBridge != null) return;
         if (mBridgeFailure != null) throw mBridgeFailure;
-        File apkFile = new File(mApk);
         if (!mFastPathVerified) {
             try {
-                String meta = apkMeta(apkFile);
-                String sha = fingerprint(apkFile);
+                String meta = apkMeta(mApkFiles);
+                String sha = fingerprint(mApkFiles);
                 mFastPathVerified = true;
                 if (!sha.equals(mCache.getProperty("apk.sha256"))) {
                     resetCache(mCache, HostRules.CACHE_FORMAT, mPackageName, meta, sha);
@@ -234,21 +277,55 @@ final class HostResolver implements AutoCloseable {
                 throw failure;
             }
         }
-        if (!hasValidDexHeader(apkFile)) {
-            IllegalStateException failure = new IllegalStateException("Unsupported or invalid DEX header");
-            mBridgeFailure = failure;
-            throw failure;
+        List<File> codeApks;
+        try {
+            codeApks = selectCodeApks(mApkFiles);
+        } catch (IllegalStateException e) {
+            mBridgeFailure = e;
+            throw e;
         }
         try {
             System.loadLibrary("dexkit");
-            mBridge = DexKitBridge.create(mApk);
+            mBridge = openBridge(codeApks);
             int threads = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
             mBridge.setThreadNum(threads);
             mRules = new HostRules(mBridge);
         } catch (LinkageError | RuntimeException e) {
+            cleanupTempMergedApk();
             IllegalStateException failure = new IllegalStateException("DexKit unavailable: " + e.getMessage(), e);
             mBridgeFailure = failure;
             throw failure;
+        }
+    }
+
+    private DexKitBridge openBridge(List<File> codeApks) {
+        if (codeApks.size() == 1) {
+            return DexKitBridge.create(codeApks.get(0).getPath());
+        }
+        try {
+            mTempMergedApk = mergeCodeApksToZip(codeApks, mCacheDir);
+            mLog.accept("Merged " + codeApks.size() + " code APKs for DexKit scan");
+            return DexKitBridge.create(mTempMergedApk.getPath());
+        } catch (IOException mergeError) {
+            cleanupTempMergedApk();
+            mLog.accept("Temp DEX merge unavailable, trying bounded in-memory fallback: " + mergeError.getMessage());
+            long maxHeapBytes = Math.max(16L * 1024L * 1024L, Runtime.getRuntime().maxMemory() / 4L);
+            long limit = Math.min(MAX_MEMORY_DEX_BYTES, maxHeapBytes);
+            try {
+                byte[][] dexBuffers = readCodeApksToMemory(codeApks, limit);
+                return DexKitBridge.create(dexBuffers);
+            } catch (IOException memError) {
+                throw new IllegalStateException("Split DEX load failed: " + memError.getMessage(), memError);
+            }
+        }
+    }
+
+    private void cleanupTempMergedApk() {
+        if (mTempMergedApk != null) {
+            if (mTempMergedApk.exists() && !mTempMergedApk.delete()) {
+                mTempMergedApk.deleteOnExit();
+            }
+            mTempMergedApk = null;
         }
     }
 
@@ -275,9 +352,53 @@ final class HostResolver implements AutoCloseable {
         return apk.getPath() + "|" + apk.length() + "|" + apk.lastModified();
     }
 
+    static String apkMeta(List<File> apkFiles) throws IOException {
+        if (apkFiles == null || apkFiles.isEmpty()) throw new IOException("Host APK missing");
+        if (apkFiles.size() == 1) return apkMeta(apkFiles.get(0));
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < apkFiles.size(); i++) {
+            if (i > 0) sb.append('\n');
+            sb.append(apkMeta(apkFiles.get(i)));
+        }
+        return sb.toString();
+    }
+
     static boolean hasValidDexHeader(File apk) {
-        if (apk == null || !apk.isFile()) return false;
+        return inspectApkDex(apk, true) == DexStatus.VALID_CODE;
+    }
+
+    /**
+     * 校验基础 APK 与所有 split APK 的 DEX 文件头：
+     * - base.apk 必须含有效 classes.dex 且全部 classes*.dex 通过 112 字节头检查；
+     * - 纯资源 / 原生库 split（无根目录 classes*.dex）安全过滤；
+     * - 任意含非法/不支持 DEX 版本（如 DEX 041）或损坏的 split 一律拒绝进入 libdexkit。
+     */
+    static List<File> selectCodeApks(List<File> apkFiles) {
+        if (apkFiles == null || apkFiles.isEmpty()) {
+            throw new IllegalStateException("Host APK missing");
+        }
+        List<File> codeApks = new ArrayList<>();
+        File base = apkFiles.get(0);
+        if (inspectApkDex(base, true) != DexStatus.VALID_CODE) {
+            throw new IllegalStateException("Unsupported or invalid DEX header");
+        }
+        codeApks.add(base);
+        for (int i = 1; i < apkFiles.size(); i++) {
+            File split = apkFiles.get(i);
+            DexStatus status = inspectApkDex(split, false);
+            if (status == DexStatus.VALID_CODE) {
+                codeApks.add(split);
+            } else if (status == DexStatus.INVALID) {
+                throw new IllegalStateException("Unsupported or invalid DEX header in split: " + split.getName());
+            }
+        }
+        return codeApks;
+    }
+
+    static DexStatus inspectApkDex(File apk, boolean requirePrimaryDex) {
+        if (apk == null || !apk.isFile()) return DexStatus.INVALID;
         try (ZipFile zip = new ZipFile(apk)) {
+            boolean hasAnyDex = false;
             boolean hasPrimaryDex = false;
             byte[] header = new byte[DEX_HEADER_SIZE];
             Enumeration<? extends ZipEntry> entries = zip.entries();
@@ -285,12 +406,110 @@ final class HostResolver implements AutoCloseable {
                 ZipEntry entry = entries.nextElement();
                 String name = entry.getName();
                 if (!CLASSES_DEX_PATTERN.matcher(name).matches()) continue;
+                hasAnyDex = true;
                 if ("classes.dex".equals(name)) hasPrimaryDex = true;
-                if (!isValidDexEntryHeader(zip, entry, header)) return false;
+                if (!isValidDexEntryHeader(zip, entry, header)) return DexStatus.INVALID;
             }
-            return hasPrimaryDex;
+            if (!hasAnyDex) return requirePrimaryDex ? DexStatus.INVALID : DexStatus.NO_DEX;
+            if (requirePrimaryDex && !hasPrimaryDex) return DexStatus.INVALID;
+            return DexStatus.VALID_CODE;
         } catch (IOException e) {
-            return false;
+            return DexStatus.INVALID;
+        }
+    }
+
+    static File mergeCodeApksToZip(List<File> codeApks, File cacheDir) throws IOException {
+        if (cacheDir == null) throw new IOException("Cache directory unavailable");
+        if (!cacheDir.isDirectory() && !cacheDir.mkdirs()) {
+            throw new IOException("Cannot create cache directory");
+        }
+        File temp = File.createTempFile(MERGED_ZIP_PREFIX, MERGED_ZIP_SUFFIX, cacheDir);
+        boolean ok = false;
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(temp))) {
+            zos.setLevel(Deflater.NO_COMPRESSION);
+            byte[] buffer = new byte[65536];
+            int dexIndex = 1;
+            for (File apk : codeApks) {
+                try (ZipFile zip = new ZipFile(apk)) {
+                    List<ZipEntry> dexEntries = collectSortedDexEntries(zip);
+                    for (ZipEntry entry : dexEntries) {
+                        String outName = dexIndex == 1 ? "classes.dex" : "classes" + dexIndex + ".dex";
+                        dexIndex++;
+                        zos.putNextEntry(new ZipEntry(outName));
+                        try (InputStream in = zip.getInputStream(entry)) {
+                            int n;
+                            while ((n = in.read(buffer)) != -1) zos.write(buffer, 0, n);
+                        }
+                        zos.closeEntry();
+                    }
+                }
+            }
+            ok = true;
+            return temp;
+        } finally {
+            if (!ok && temp.exists() && !temp.delete()) {
+                temp.deleteOnExit();
+            }
+        }
+    }
+
+    static byte[][] readCodeApksToMemory(List<File> codeApks, long maxTotalBytes) throws IOException {
+        List<byte[]> result = new ArrayList<>();
+        long total = 0L;
+        byte[] buffer = new byte[65536];
+        for (File apk : codeApks) {
+            try (ZipFile zip = new ZipFile(apk)) {
+                List<ZipEntry> dexEntries = collectSortedDexEntries(zip);
+                for (ZipEntry entry : dexEntries) {
+                    long declaredSize = entry.getSize();
+                    if (declaredSize > 0 && total + declaredSize > maxTotalBytes) {
+                        throw new IllegalStateException("Split DEX exceeds in-memory limit");
+                    }
+                    ByteArrayOutputStream out = new ByteArrayOutputStream(
+                            declaredSize > 0 && declaredSize <= Integer.MAX_VALUE ? (int) declaredSize : 65536);
+                    try (InputStream in = zip.getInputStream(entry)) {
+                        int n;
+                        while ((n = in.read(buffer)) != -1) {
+                            total += n;
+                            if (total > maxTotalBytes) {
+                                throw new IllegalStateException("Split DEX exceeds in-memory limit");
+                            }
+                            out.write(buffer, 0, n);
+                        }
+                    }
+                    result.add(out.toByteArray());
+                }
+            }
+        }
+        return result.toArray(new byte[0][]);
+    }
+
+    private static List<ZipEntry> collectSortedDexEntries(ZipFile zip) {
+        List<ZipEntry> dexEntries = new ArrayList<>();
+        Enumeration<? extends ZipEntry> entries = zip.entries();
+        while (entries.hasMoreElements()) {
+            ZipEntry entry = entries.nextElement();
+            if (CLASSES_DEX_PATTERN.matcher(entry.getName()).matches()) {
+                dexEntries.add(entry);
+            }
+        }
+        dexEntries.sort((a, b) -> Integer.compare(dexOrdinal(a.getName()), dexOrdinal(b.getName())));
+        return dexEntries;
+    }
+
+    private static int dexOrdinal(String name) {
+        if ("classes.dex".equals(name)) return 1;
+        return Integer.parseInt(name.substring("classes".length(), name.length() - ".dex".length()));
+    }
+
+    static void cleanupStaleMergedZips(File cacheDir) {
+        if (cacheDir == null || !cacheDir.isDirectory()) return;
+        File[] files = cacheDir.listFiles((dir, name) ->
+                name.startsWith(MERGED_ZIP_PREFIX) && name.endsWith(MERGED_ZIP_SUFFIX));
+        if (files == null) return;
+        for (File stale : files) {
+            //noinspection ResultOfMethodCallIgnored
+            stale.delete();
         }
     }
 
@@ -349,13 +568,33 @@ final class HostResolver implements AutoCloseable {
 
     static String fingerprint(File apk) throws Exception {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        updateDigestWithFile(digest, apk);
+        return toHex(digest.digest());
+    }
+
+    static String fingerprint(List<File> apkFiles) throws Exception {
+        if (apkFiles == null || apkFiles.isEmpty()) throw new IOException("Host APK missing");
+        if (apkFiles.size() == 1) return fingerprint(apkFiles.get(0));
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        for (File apk : apkFiles) {
+            String header = apk.getPath() + "\u0000" + apk.length() + "\u0000";
+            digest.update(header.getBytes(StandardCharsets.UTF_8));
+            updateDigestWithFile(digest, apk);
+        }
+        return toHex(digest.digest());
+    }
+
+    private static void updateDigestWithFile(MessageDigest digest, File apk) throws IOException {
         try (FileInputStream input = new FileInputStream(apk)) {
             byte[] buffer = new byte[65536];
             int length;
             while ((length = input.read(buffer)) != -1) digest.update(buffer, 0, length);
         }
-        StringBuilder result = new StringBuilder();
-        for (byte value : digest.digest()) result.append(String.format(java.util.Locale.ROOT, "%02x", value & 255));
+    }
+
+    private static String toHex(byte[] bytes) {
+        StringBuilder result = new StringBuilder(bytes.length * 2);
+        for (byte value : bytes) result.append(String.format(java.util.Locale.ROOT, "%02x", value & 255));
         return result.toString();
     }
 
@@ -382,6 +621,7 @@ final class HostResolver implements AutoCloseable {
             mBridge = null;
             mRules = null;
         }
+        cleanupTempMergedApk();
         if (!mDirty || !mAllowScan) return;
         FileOutputStream output = null;
         try {

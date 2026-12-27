@@ -31,5 +31,36 @@ public class HostRulesTest {
             assertNotEquals(HostRules.symbolKey(key), HostRules.failureKey(key));
         }
         assertThrows(IllegalArgumentException.class, () -> HostRules.ruleVersion("unknown_rule"));
+        assertTrue(HostRules.ruleVersion("overlay") >= 3);
+        assertTrue(HostRules.ruleVersion("vip_info_expired") >= 2);
+        assertTrue(HostRules.ruleVersion("vip_info_svip") >= 2);
+        assertTrue(HostRules.ruleVersion("vip_info_category") >= 2);
+    }
+
+    @Test
+    public void vipAccessorNameDerivationRequiresUniqueIntersectionAndDifference() {
+        Set<String> isVipCalls = Collections.singleton("k");
+        Set<String> isSvipCalls = new HashSet<>(Arrays.asList("k", "v"));
+        String[] forward = HostRules.deriveVipAccessorNames(isVipCalls, isSvipCalls);
+        assertEquals("k", forward[0]);
+        assertEquals("v", forward[1]);
+
+        String[] reverse = HostRules.deriveVipAccessorNames(isSvipCalls, isVipCalls);
+        assertEquals("k", reverse[0]);
+        assertEquals("v", reverse[1]);
+
+        // 缺少交集、缺少差集或存在多个歧义访问器时均须拒绝
+        assertThrows(IllegalStateException.class, () ->
+                HostRules.deriveVipAccessorNames(Collections.singleton("k"), Collections.singleton("k")));
+        assertThrows(IllegalStateException.class, () ->
+                HostRules.deriveVipAccessorNames(Collections.singleton("a"), Collections.singleton("b")));
+        assertThrows(IllegalStateException.class, () ->
+                HostRules.deriveVipAccessorNames(
+                        new HashSet<>(Arrays.asList("k", "g")),
+                        new HashSet<>(Arrays.asList("k", "g", "v"))));
+        assertThrows(IllegalStateException.class, () ->
+                HostRules.deriveVipAccessorNames(
+                        Collections.singleton("k"),
+                        new HashSet<>(Arrays.asList("k", "v", "g"))));
     }
 }

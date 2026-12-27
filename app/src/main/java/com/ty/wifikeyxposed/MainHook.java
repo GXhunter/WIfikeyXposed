@@ -1656,13 +1656,16 @@ public class MainHook extends XposedModule {
                     || currentAction.getType() != TextView.class) {
                 throw new NoSuchMethodException("Unexpected home action binding");
             }
+            final AtomicBoolean loggedBadgeHide = new AtomicBoolean(false);
             hookProtective(render, chain -> {
                 Object result = chain.proceed();
                 Object bound = binding.get(chain.getThisObject());
                 TextView action = bound != null ? (TextView) currentAction.get(bound) : null;
                 if (action != null && "该WiFi可加速".contentEquals(action.getText())) {
                     boolean hide = isGroupEnabled(FeatureGroups.ID_REMOVE_ADS);
-                    if (setManagedHidden(action, FeatureGroups.ID_REMOVE_ADS, hide, false) && hide) {
+                    if (setManagedHidden(action, FeatureGroups.ID_REMOVE_ADS, hide, false)
+                            && hide
+                            && loggedBadgeHide.compareAndSet(false, true)) {
                         log(4, TAG, "Hidden WiFi acceleration badge");
                     }
                 }
@@ -1907,6 +1910,113 @@ public class MainHook extends XposedModule {
             unhookAll(handles);
             log(5, TAG, "VIP checks unavailable: " + e.getMessage());
         }
+        hookVipInfoAccessors();
+    }
+
+    /**
+     * 拦截 VIPInfo 实现类的 isExpired / isSVIP / VIP_CATEGORY 访问器，覆盖跳过静态判定直接读取对象属性的调用点；
+     * 与静态谓词分组隔离，解析或校验失败时独立回滚，不影响主 VIP 判定。
+     */
+    private void hookVipInfoAccessors() {
+        List<XposedInterface.HookHandle> infoHandles = new ArrayList<>();
+        try {
+            List<Method> expiredMethods = mResolver.methods("vip_info_expired");
+            List<Method> svipMethods = mResolver.methods("vip_info_svip");
+            List<Method> categoryMethods = mResolver.methods("vip_info_category");
+
+            for (Method m : expiredMethods) {
+                if (m.getReturnType() != boolean.class || Modifier.isStatic(m.getModifiers())
+                        || m.getParameterCount() != 0) {
+                    throw new NoSuchMethodException("VIP expired accessor signature");
+                }
+            }
+            Set<Class<?>> vipImplOwners = new java.util.HashSet<>();
+            for (Method m : svipMethods) {
+                if (m.getReturnType() != boolean.class || Modifier.isStatic(m.getModifiers())
+                        || m.getParameterCount() != 0) {
+                    throw new NoSuchMethodException("VIP svip accessor signature");
+                }
+                vipImplOwners.add(m.getDeclaringClass());
+            }
+            Object[] categoryValues = new Object[categoryMethods.size()];
+            for (int i = 0; i < categoryMethods.size(); i++) {
+                Method m = categoryMethods.get(i);
+                if (!m.getReturnType().isEnum() || Modifier.isStatic(m.getModifiers())
+                        || m.getParameterCount() != 0) {
+                    throw new NoSuchMethodException("VIP category accessor signature");
+                }
+                Object value = selectVipCategoryConstant(m.getReturnType());
+                if (value == null) {
+                    throw new NoSuchMethodException("VIP category enum constant unavailable");
+                }
+                categoryValues[i] = value;
+                vipImplOwners.add(m.getDeclaringClass());
+            }
+
+            final Class<?>[] ownerSnapshot = vipImplOwners.toArray(new Class<?>[0]);
+            final AtomicBoolean loggedExpired = new AtomicBoolean(false);
+            final AtomicBoolean loggedSvip = new AtomicBoolean(false);
+            final AtomicBoolean loggedCategory = new AtomicBoolean(false);
+            for (Method m : expiredMethods) {
+                final boolean inheritedFromBase = !vipImplOwners.contains(m.getDeclaringClass());
+                hookProtective(m, chain -> {
+                    if (!isGroupEnabled(FeatureGroups.ID_UNLOCK_VIP)) return chain.proceed();
+                    if (inheritedFromBase && !isInstanceOfAny(chain.getThisObject(), ownerSnapshot)) {
+                        return chain.proceed();
+                    }
+                    if (loggedExpired.compareAndSet(false, true)) {
+                        log(4, TAG, "Spoofed VIP info expired -> false");
+                    }
+                    return Boolean.FALSE;
+                }, infoHandles);
+            }
+            for (Method m : svipMethods) {
+                hookProtective(m, chain -> {
+                    if (!isGroupEnabled(FeatureGroups.ID_UNLOCK_VIP)) return chain.proceed();
+                    if (loggedSvip.compareAndSet(false, true)) {
+                        log(4, TAG, "Spoofed VIP info svip -> true");
+                    }
+                    return Boolean.TRUE;
+                }, infoHandles);
+            }
+            for (int i = 0; i < categoryMethods.size(); i++) {
+                final Object targetCategory = categoryValues[i];
+                hookProtective(categoryMethods.get(i), chain -> {
+                    if (!isGroupEnabled(FeatureGroups.ID_UNLOCK_VIP)) return chain.proceed();
+                    if (loggedCategory.compareAndSet(false, true)) {
+                        log(4, TAG, "Spoofed VIP info category -> " + targetCategory);
+                    }
+                    return targetCategory;
+                }, infoHandles);
+            }
+            log(4, TAG, "Installed VIP info accessors: " + infoHandles.size());
+        } catch (ReflectiveOperationException | IllegalStateException | LinkageError e) {
+            unhookAll(infoHandles);
+            log(5, TAG, "VIP info accessors unavailable: " + e.getMessage());
+        }
+    }
+
+    private static Object selectVipCategoryConstant(Class<?> enumType) {
+        Object[] constants = enumType.getEnumConstants();
+        if (constants == null || constants.length == 0) return null;
+        Object year = null;
+        Object fallback = null;
+        for (Object constant : constants) {
+            if (!(constant instanceof Enum<?>)) continue;
+            String name = ((Enum<?>) constant).name();
+            if ("SEASON".equals(name)) return constant;
+            if ("YEAR".equals(name)) year = constant;
+            else if (fallback == null && !"UNKNOWN".equals(name)) fallback = constant;
+        }
+        return year != null ? year : fallback;
+    }
+
+    private static boolean isInstanceOfAny(Object target, Class<?>[] types) {
+        if (target == null) return false;
+        for (Class<?> type : types) {
+            if (type.isInstance(target)) return true;
+        }
+        return false;
     }
 
     /** 分别定位连接前清理、先删后加和失败后清理；按需解析（需重启宿主生效）。 */
@@ -1983,9 +2093,15 @@ public class MainHook extends XposedModule {
                     new Class<?>[]{String.class, Context.class})) {
                 throw new NoSuchMethodException("Overlay check signature");
             }
+            final AtomicBoolean loggedOverlay = new AtomicBoolean(false);
             hookProtective(overlay, chain -> {
+                Object permission = chain.getArgs().get(0);
                 if (isGroupEnabled(FeatureGroups.ID_BYPASS_CONNECT_GUIDES)
-                        && "android:system_alert_window".equals(chain.getArgs().get(0))) {
+                        && ("android:system_alert_window".equals(permission)
+                        || "android.permission.SYSTEM_ALERT_WINDOW".equals(permission))) {
+                    if (loggedOverlay.compareAndSet(false, true)) {
+                        log(4, TAG, "Bypassed overlay guide check (" + permission + ") -> true");
+                    }
                     return true;
                 }
                 return chain.proceed();

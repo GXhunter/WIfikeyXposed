@@ -1,10 +1,11 @@
 name: Release
 
-# 推送版本 tag 后构建并上传到 Release 草稿。
+# 推送版本 tag 后构建并上传到 Release 草稿；也支持手动触发构建校验。
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -26,28 +27,40 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.ref }}
 
-      - name: 校验 tag 与 versionName 一致
+      - name: 解析版本并校验 tag
         id: ver
         shell: bash
         env:
-          TAG: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-            echo "::error::tag '$TAG' 不符合 vX.Y.Z 格式"
-            exit 1
-          fi
-          VERSION="${BASH_REMATCH[1]}"
           NAME="$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n1)"
           CODE="$(grep -oP 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts | head -n1)"
-          echo "解析结果: tag=$TAG versionName=$NAME versionCode=$CODE"
-          if [[ "$NAME" != "$VERSION" ]]; then
-            echo "::error::tag $TAG 与 app/build.gradle.kts 的 versionName（$NAME）不一致，请先改版本号再打 tag"
+          if [[ -z "$NAME" || -z "$CODE" ]]; then
+            echo "::error::未能从 app/build.gradle.kts 解析 versionName/versionCode"
             exit 1
           fi
+          IS_TAG="false"
+          TAG="v${NAME}"
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            IS_TAG="true"
+            TAG="$REF_NAME"
+            if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+              echo "::error::tag '$TAG' 不符合 vX.Y.Z 格式"
+              exit 1
+            fi
+            TAG_VERSION="${BASH_REMATCH[1]}"
+            if [[ "$NAME" != "$TAG_VERSION" ]]; then
+              echo "::error::tag $TAG 与 app/build.gradle.kts 的 versionName（$NAME）不一致，请先改版本号再打 tag"
+              exit 1
+            fi
+          fi
+          echo "解析结果: is_tag=$IS_TAG tag=$TAG versionName=$NAME versionCode=$CODE"
           {
+            echo "is_tag=$IS_TAG"
             echo "tag=$TAG"
-            echo "version=$VERSION"
+            echo "version=$NAME"
             echo "version_code=$CODE"
           } >> "$GITHUB_OUTPUT"
 
@@ -113,7 +126,7 @@ jobs:
           done
           [[ $missing -eq 0 ]] || exit 1
           umask 077
-          printf '%s' "$KEYSTORE_BASE64" | base64 -d > app/wifikeyxposed.keystore
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > app/wifikeyxposed.keystore
           test -s app/wifikeyxposed.keystore
           property() {
             local value="$2"
@@ -265,7 +278,17 @@ jobs:
             echo "sha=$OUT.sha256"
           } >> "$GITHUB_OUTPUT"
 
+      - name: 上传构建产物 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WIfikeyXposed-v${{ steps.ver.outputs.version }}
+          path: |
+            ${{ steps.artifact.outputs.apk }}
+            ${{ steps.artifact.outputs.sha }}
+          if-no-files-found: error
+
       - name: 生成 Release 说明
+        if: steps.ver.outputs.is_tag == 'true'
         shell: bash
         env:
           VERSION: ${{ steps.ver.outputs.version }}
@@ -295,6 +318,7 @@ jobs:
           cat release_notes.md
 
       - name: 上传到 GitHub Release 草稿
+        if: steps.ver.outputs.is_tag == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
@@ -306,3 +330,8 @@ jobs:
           fail_on_unmatched_files: true
           draft: true
           prerelease: false
+
+      - name: 清理临时签名材料
+        if: always()
+        shell: bash
+        run: rm -f app/wifikeyxposed.keystore app/keystore.properties
